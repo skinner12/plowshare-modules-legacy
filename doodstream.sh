@@ -78,6 +78,13 @@ doodstream_upload() {
     log_error "File NOT Uploaded"
     return "$ERR_FATAL"
   else
+    # Some upload servers still return this obsolete playback domain. The
+    # canonical site redirects to the current player domain; keep the full path.
+    case "$EMBED" in
+      https://dsvplay.com/e/*)
+        EMBED="https://doodstream.com${EMBED#https://dsvplay.com}"
+        ;;
+    esac
     echo "$EMBED"
   fi
 
