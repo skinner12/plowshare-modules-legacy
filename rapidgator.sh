@@ -59,27 +59,96 @@ rapidgator_login() {
         log_debug "Using 2FA code"
     fi
     
-    # Login request with parameters in URL
-    JSON=$(curl -s --fail "$LOGIN_URL") || return
+    local TRY WAIT
+    for TRY in 1 2; do
+        # Login request with parameters in URL
+        JSON=$(curl -s --fail --max-time 60 "$LOGIN_URL") || return
 
-    log_debug "Login response: $JSON"
+        log_debug "Login response: $JSON"
 
-    # Check for 2FA requirement
-    if match '"status":401' "$JSON" && match 'code is required' "$JSON"; then
-        log_error "Two-factor authentication required. Use --2fa=CODE option"
-        return $ERR_LOGIN_FAILED
-    fi
+        # Check for 2FA requirement
+        if match '"status":401' "$JSON" && match 'code is required' "$JSON"; then
+            log_error "Two-factor authentication required. Use --2fa=CODE option"
+            return $ERR_LOGIN_FAILED
+        fi
 
-    # Check for errors
-    if match '"status":200' "$JSON"; then
-        TOKEN=$(parse_json 'token' <<< "$JSON") || return
-        log_debug "Login successful, token: $TOKEN"
-        echo "$TOKEN"
-        return 0
-    else
+        if match '"status":200' "$JSON"; then
+            TOKEN=$(parse_json 'token' <<< "$JSON") || return
+            log_debug "Login successful"
+            echo "$TOKEN"
+            return 0
+        fi
+
+        # {"response":null,"status":401,"details":"Error: Frequent logins. Please wait 20 sec..."}
+        # Sit out a short wait once. Longer ones ("Please wait 10 minutes") are
+        # reported, so the caller can hold every upload back.
+        WAIT=$(parse_quiet . 'Frequent logins[^0-9]*\([0-9][0-9]*\) sec' <<< "$JSON")
+        if [ "$TRY" -eq 1 ] && [ -n "$WAIT" ] && [ "$WAIT" -le 60 ]; then
+            log_debug "Rapidgator: frequent logins, waiting $((WAIT + 2)) seconds"
+            sleep $((WAIT + 2))
+            continue
+        fi
+
         log_error "Login failed: $JSON"
         return $ERR_LOGIN_FAILED
+    done
+}
+
+# Static function. Return an API token for the account, from the token cache
+# when it is younger than RAPIDGATOR_TOKEN_TTL seconds (default 3600), else
+# by logging in. Uploads running at the same time share the token, so the
+# account logs in about once an hour instead of once per file. A lock held
+# across plowup processes lets only one of them log in at a time.
+# $1: authentication
+# $2: cookie file
+# $3: base URL
+# $4: 2FA code (optional)
+# $5: token the API refused (optional): log in unless the cache holds another
+# stdout: token
+rapidgator_token() {
+    local -r AUTH=$1
+    local -r COOKIE_FILE=$2
+    local -r BASE_URL=$3
+    local -r TWOFA_CODE=$4
+    local -r REFUSED=$5
+    local -r TTL=${RAPIDGATOR_TOKEN_TTL:-3600}
+    local DIR FILE USERNAME PASSWORD STAMP TOKEN LOCK_FD
+
+    split_auth "$AUTH" USERNAME PASSWORD || return
+    DIR=${RAPIDGATOR_TOKEN_DIR:-${PLOWSHARE_CONFDIR:-$HOME/.config/plowshare}/storage/rapidgator}
+    if ! mkdir -p "$DIR" 2>/dev/null || ! chmod 700 "$DIR"; then
+        log_debug "Rapidgator: token cache unavailable: $DIR"
+        rapidgator_login "$AUTH" "$COOKIE_FILE" "$BASE_URL" "$TWOFA_CODE"
+        return
     fi
+    FILE="$DIR/$(printf '%s' "$USERNAME" | md5sum | cut -d' ' -f1)"
+
+    # Runs in a command substitution: the lock is released when it exits.
+    if command -v flock >/dev/null 2>&1; then
+        if ! { exec {LOCK_FD}>>"$FILE.lock" && flock -x "$LOCK_FD"; }; then
+            log_debug "Rapidgator: token cache lock unavailable"
+        fi
+    else
+        log_debug "Rapidgator: flock missing, logins are not serialized"
+    fi
+
+    if [ -s "$FILE" ]; then
+        { read -r STAMP; read -r TOKEN; } < "$FILE"
+        if [[ $STAMP =~ ^[0-9]+$ ]] && [ -n "$TOKEN" ] && \
+                [ "$TOKEN" != "$REFUSED" ] && (( $(date -u +%s) - STAMP < TTL )); then
+            log_debug "Rapidgator: using cached token"
+            echo "$TOKEN"
+            return 0
+        fi
+    fi
+
+    rm -f "$FILE"
+    TOKEN=$(rapidgator_login "$AUTH" "$COOKIE_FILE" "$BASE_URL" "$TWOFA_CODE") || return
+    if ! { ( umask 077 && printf '%s\n%s\n' "$(date -u +%s)" "$TOKEN" > "$FILE.$$" ) && \
+            mv -f "$FILE.$$" "$FILE"; }; then
+        log_debug "Rapidgator: could not cache the token"
+    fi
+    echo "$TOKEN"
 }
 
 # Upload a file to Rapidgator
@@ -101,9 +170,8 @@ rapidgator_upload() {
         return $ERR_LINK_NEED_PERMISSIONS
     fi
 
-    # Login and get token
-    TOKEN=$(rapidgator_login "$AUTH" "$COOKIE_FILE" "$BASE_URL" "$TWOFA") || return
-    
+    TOKEN=$(rapidgator_token "$AUTH" "$COOKIE_FILE" "$BASE_URL" "$TWOFA") || return
+
     # Get file size
     FILE_SIZE=$(get_filesize "$FILE") || return
     log_debug "File size: $FILE_SIZE bytes"
@@ -113,21 +181,30 @@ rapidgator_upload() {
     FILE_HASH=$(md5sum "$FILE" | cut -d' ' -f1) || return
     log_debug "File hash: $FILE_HASH"
 
-    # Build upload request URL with required parameters
-    local REQUEST_URL="$BASE_URL/api/v2/file/upload?token=$TOKEN"
-    REQUEST_URL="${REQUEST_URL}&name=$(uri_encode_strict <<< "$DESTFILE")"
-    REQUEST_URL="${REQUEST_URL}&hash=$FILE_HASH"
-    REQUEST_URL="${REQUEST_URL}&size=$FILE_SIZE"
-    
+    # Build upload request parameters
+    local QUERY
+    QUERY="name=$(uri_encode_strict <<< "$DESTFILE")"
+    QUERY="${QUERY}&hash=$FILE_HASH"
+    QUERY="${QUERY}&size=$FILE_SIZE"
+
     # Add folder if specified
     if [ -n "$FOLDER" ]; then
-        REQUEST_URL="${REQUEST_URL}&folder_id=$FOLDER"
+        QUERY="${QUERY}&folder_id=$FOLDER"
     fi
 
     # Request upload URL
     log_debug "Requesting upload URL"
-    JSON=$(curl -s --fail "$REQUEST_URL") || return
+    JSON=$(curl -s --fail "$BASE_URL/api/v2/file/upload?token=$TOKEN&$QUERY") || JSON=''
     log_debug "Upload request response: $JSON"
+
+    # A cached token may have expired, whatever error the API reports for it:
+    # log in again once.
+    if ! match '"status":200' "$JSON"; then
+        log_debug "Rapidgator: upload request refused, logging in again"
+        TOKEN=$(rapidgator_token "$AUTH" "$COOKIE_FILE" "$BASE_URL" "$TWOFA" "$TOKEN") || return
+        JSON=$(curl -s --fail "$BASE_URL/api/v2/file/upload?token=$TOKEN&$QUERY") || return
+        log_debug "Upload request response: $JSON"
+    fi
 
     # Parse upload server response
     if ! match '"status":200' "$JSON"; then
