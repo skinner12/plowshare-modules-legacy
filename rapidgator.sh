@@ -198,8 +198,9 @@ rapidgator_upload() {
     log_debug "Upload request response: $JSON"
 
     # A cached token may have expired, whatever error the API reports for it:
-    # log in again once.
-    if ! match '"status":200' "$JSON"; then
+    # log in again once. A blocked file is refused with any token:
+    # {"response":null,"status":400,"details":"Error: File is blocked"}
+    if ! match '"status":200' "$JSON" && ! match 'File is blocked' "$JSON"; then
         log_debug "Rapidgator: upload request refused, logging in again"
         TOKEN=$(rapidgator_token "$AUTH" "$COOKIE_FILE" "$BASE_URL" "$TWOFA" "$TOKEN") || return
         JSON=$(curl -s --fail "$BASE_URL/api/v2/file/upload?token=$TOKEN&$QUERY") || return
